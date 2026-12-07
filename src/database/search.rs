@@ -2331,7 +2331,23 @@ impl VectorSearchManager {
         };
 
         let mut function_matches = Vec::new();
+        // Deduplicate exact matches upfront by (file_path, qualifier, name, body_hash).
+        // Because rows with the exact same body_hash have identical similarity scores,
+        // we can safely discard redundant copies (like repeated header inclusions or
+        // unchanged functions across commits) before cloning bodies or sorting, while
+        // keeping distinct owners that share a file, bare name, and body.
+        let mut seen = std::collections::HashSet::new();
         for meta in all_metadata {
+            let dedup_key = (
+                meta.file_path.clone(),
+                meta.qualifier.clone(),
+                meta.name.clone(),
+                meta.body_hash.clone(),
+            );
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+
             let similarity_score = meta
                 .body_hash
                 .as_deref()
@@ -2368,6 +2384,8 @@ impl VectorSearchManager {
                 .partial_cmp(&a.similarity_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+
+        function_matches.truncate(limit);
 
         Ok(function_matches)
     }
@@ -3880,5 +3898,96 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "encoder failed");
         assert_eq!(calls, 2);
+    }
+
+    fn make_test_function(
+        name: &str,
+        file_path: &str,
+        git_file_hash: &str,
+        qualifier: Option<&str>,
+        body: &str,
+    ) -> FunctionInfo {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "file_path": file_path,
+            "git_file_hash": git_file_hash,
+            "line_start": 1,
+            "line_end": 3,
+            "return_type": "i32",
+            "parameters": [],
+            "body": body,
+            "qualifier": qualifier,
+        }))
+        .unwrap()
+    }
+
+    fn unit_vector(first: f32, second: f32) -> Vec<f32> {
+        let mut vec = vec![0.0_f32; 256];
+        vec[0] = first;
+        vec[1] = second;
+        vec
+    }
+
+    #[tokio::test]
+    async fn search_similar_functions_dedups_and_truncates() {
+        use crate::database::connection::DatabaseManager;
+        use crate::database::vectors::VectorEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("search-dedup.db");
+        let db = DatabaseManager::new(db_path.to_str().unwrap(), String::new())
+            .await
+            .unwrap();
+        db.create_tables().await.unwrap();
+
+        let shared_body = "fn new() -> i32 { 0 }";
+        let other_body = "fn other() -> i32 { 1 }";
+        db.insert_functions(vec![
+            make_test_function("new", "src/lib.rs", "hash1", Some("Alpha"), shared_body),
+            make_test_function("new", "src/lib.rs", "hash2", Some("Alpha"), shared_body),
+            make_test_function("new", "src/lib.rs", "hash1", Some("Beta"), shared_body),
+            make_test_function("other", "src/other.rs", "hash1", None, other_body),
+        ])
+        .await
+        .unwrap();
+
+        let vector_store = db.get_vector_store().await.unwrap();
+        vector_store
+            .insert_batch(vec![
+                VectorEntry {
+                    content_hash: crate::hash::compute_blake3_hash(shared_body),
+                    vector: unit_vector(1.0, 0.0),
+                },
+                VectorEntry {
+                    content_hash: crate::hash::compute_blake3_hash(other_body),
+                    vector: unit_vector(0.6, 0.8),
+                },
+            ])
+            .await
+            .unwrap();
+
+        let query = unit_vector(1.0, 0.0);
+
+        // Limit >= unique count: duplicate Alpha copies collapse, both qualifiers survive.
+        let matches = db
+            .search_similar_functions_with_scores(&query, 3, None)
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 3);
+        let mut new_qualifiers: Vec<Option<&str>> = matches
+            .iter()
+            .filter(|m| m.function.name == "new")
+            .map(|m| m.function.qualifier.as_deref())
+            .collect();
+        new_qualifiers.sort();
+        assert_eq!(new_qualifiers, vec![Some("Alpha"), Some("Beta")]);
+
+        // Limit < unique matching rows across top vectors: output is truncated to limit.
+        let truncated = db
+            .search_similar_functions_with_scores(&query, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(truncated.len(), 2);
+        assert!(truncated.iter().all(|m| m.function.name == "new"));
     }
 }
