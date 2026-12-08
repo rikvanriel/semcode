@@ -386,7 +386,7 @@ async fn clone_lore_repository(lore_url: &str, db_path: &str) -> Result<PathBuf>
 
         // Fetch new commits from remote
         info!("Fetching new commits from remote...");
-        let repo = gix::discover(&clone_path)?;
+        let repo = gix::open(&clone_path)?;
 
         // Find the remote named "origin"
         let remote = repo.find_remote("origin")?;
@@ -604,7 +604,7 @@ async fn fetch_lore_archive(repo_path: PathBuf) -> Result<gix::Repository> {
 
     // Run blocking git operations on the blocking thread pool
     let repo = tokio::task::spawn_blocking(move || -> Result<gix::Repository> {
-        let repo = gix::discover(&repo_path)?;
+        let repo = gix::open(&repo_path)?;
 
         // Find the remote named "origin"
         let remote = repo.find_remote("origin")?;
@@ -1479,7 +1479,7 @@ async fn async_main() -> Result<()> {
                 info!("Lore archive cloned to: {}", clone_path.display());
 
                 // Open the repository
-                let lore_repo = match gix::discover(&clone_path) {
+                let lore_repo = match gix::open(&clone_path) {
                     Ok(repo) => repo,
                     Err(e) => {
                         eprintln!("Error opening repository {}: {}", clone_path.display(), e);
