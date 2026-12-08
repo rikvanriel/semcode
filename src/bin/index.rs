@@ -274,6 +274,51 @@ fn resolve_lore_url(lore_arg: &str, manifest: &serde_json::Value) -> Result<Stri
     }
 }
 
+/// Map a lore archive git URL to its relative directory path under `<db_dir>/lore/`.
+///
+/// Strips only the `"git"` path segment immediately preceding the final `<archive>.git`
+/// component so lists actually named `"git"` (e.g. `.../git/git/0.git`) preserve their
+/// list directory (`"git/0"`).
+fn lore_repo_relative_path(url: &str) -> Result<String> {
+    let url_parts: Vec<&str> = url.trim_end_matches('/').split('/').collect();
+
+    let lore_index = url_parts
+        .iter()
+        .position(|&part| part.contains("lore.kernel.org"));
+    let mut path_parts: Vec<&str> = if let Some(idx) = lore_index {
+        url_parts[(idx + 1)..].to_vec()
+    } else {
+        url_parts
+    };
+
+    if path_parts.len() >= 2 && path_parts[path_parts.len() - 2] == "git" {
+        path_parts.remove(path_parts.len() - 2);
+    }
+
+    if lore_index.is_none() && path_parts.len() > 2 {
+        path_parts.drain(..path_parts.len() - 2);
+    }
+
+    if path_parts.is_empty() {
+        return Err(anyhow::anyhow!("Invalid lore URL: {}", url));
+    }
+
+    let last_idx = path_parts.len() - 1;
+    let last_part = path_parts[last_idx]
+        .strip_suffix(".git")
+        .unwrap_or(path_parts[last_idx]);
+
+    if last_idx == 0 {
+        Ok(last_part.to_string())
+    } else {
+        Ok(format!(
+            "{}/{}",
+            path_parts[..last_idx].join("/"),
+            last_part
+        ))
+    }
+}
+
 /// Clone a lore.kernel.org archive into <db_dir>/lore/<repo>
 async fn clone_lore_repository(lore_url: &str, db_path: &str) -> Result<PathBuf> {
     use std::fs;
@@ -300,75 +345,7 @@ async fn clone_lore_repository(lore_url: &str, db_path: &str) -> Result<PathBuf>
         resolved_url
     };
 
-    // Extract list path from URL
-    // Example: "https://lore.kernel.org/bpf/git/0.git" -> "bpf/0"
-    // We want to remove the "/git/" component that appears in the manifest URLs
-    // and strip the .git suffix from the final component
-    let url_parts: Vec<&str> = final_url.trim_end_matches('/').split('/').collect();
-
-    // Find where "lore.kernel.org" ends and extract everything after it
-    let lore_index = url_parts
-        .iter()
-        .position(|&part| part.contains("lore.kernel.org"));
-    let repo_name = if let Some(idx) = lore_index {
-        // Get all parts after lore.kernel.org
-        let parts_after = &url_parts[(idx + 1)..];
-
-        // Filter out "git" component if present
-        // Example: ["bpf", "git", "0.git"] -> ["bpf", "0.git"]
-        let filtered_parts: Vec<&str> = parts_after
-            .iter()
-            .filter(|&&part| part != "git")
-            .copied()
-            .collect();
-
-        // Strip .git suffix from the last component
-        // Example: "bpf/0.git" -> "bpf/0"
-        if filtered_parts.is_empty() {
-            return Err(anyhow::anyhow!("Invalid lore URL: {}", final_url));
-        }
-
-        let path_parts = filtered_parts;
-        let last_idx = path_parts.len() - 1;
-        let last_part = path_parts[last_idx]
-            .strip_suffix(".git")
-            .unwrap_or(path_parts[last_idx]);
-
-        if last_idx == 0 {
-            last_part.to_string()
-        } else {
-            format!("{}/{}", path_parts[..last_idx].join("/"), last_part)
-        }
-    } else {
-        // Fallback: just use the last two parts, filtering out "git"
-        let filtered_parts: Vec<&str> = url_parts
-            .iter()
-            .rev()
-            .take(3) // Take last 3 parts in case "git" is in there
-            .filter(|&&part| part != "git")
-            .take(2) // Only keep 2 parts
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-
-        if filtered_parts.is_empty() {
-            return Err(anyhow::anyhow!("Invalid lore URL: {}", final_url));
-        }
-
-        // Strip .git suffix from the last component
-        let last_idx = filtered_parts.len() - 1;
-        let last_part = filtered_parts[last_idx]
-            .strip_suffix(".git")
-            .unwrap_or(filtered_parts[last_idx]);
-
-        if last_idx == 0 {
-            last_part.to_string()
-        } else {
-            format!("{}/{}", filtered_parts[..last_idx].join("/"), last_part)
-        }
-    };
+    let repo_name = lore_repo_relative_path(&final_url)?;
 
     // Create lore directory structure
     let lore_base_dir = PathBuf::from(db_path).join("lore");
@@ -2417,6 +2394,26 @@ mod tests {
         assert_eq!(
             result.unwrap().unwrap_err().to_string(),
             "Failed to fetch manifest: HTTP 503 Service Unavailable"
+        );
+    }
+
+    #[test]
+    fn lore_repo_relative_path_preserves_git_list_name() {
+        assert_eq!(
+            lore_repo_relative_path("https://lore.kernel.org/bpf/git/0.git").unwrap(),
+            "bpf/0"
+        );
+        assert_eq!(
+            lore_repo_relative_path("https://lore.kernel.org/git/git/1.git").unwrap(),
+            "git/1"
+        );
+        assert_eq!(
+            lore_repo_relative_path("https://mirror.example.org/git/git/2.git").unwrap(),
+            "git/2"
+        );
+        assert_eq!(
+            lore_repo_relative_path("https://mirror.example.org/bpf/0.git").unwrap(),
+            "bpf/0"
         );
     }
 }
